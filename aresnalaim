@@ -1,4 +1,4 @@
--- ArsenalAssist.lua  (Luau, executor environment, no metamethod hooks, Linoria UI)
+-- ArsenalAssist.lua  (Luau, executor environment, Linoria UI)
 -- Single self-contained file, so it can be hosted and run as:
 --   loadstring(game:HttpGet("<raw URL of this file>"))()
 
@@ -23,7 +23,7 @@ if type(Env.ArsenalAssistUnload) == "function" then
 end
 
 -- All tunables live here; the UI writes into this table.
--- Smoothing, hit chance, prediction and priorities are UNCALIBRATED.
+-- Smoothing, hit chance, prediction, priorities, weather and movement values are UNCALIBRATED.
 local Config = {
     -- Fallback keybinds, used ONLY when the Linoria UI failed to load.
     Keys = {
@@ -36,6 +36,8 @@ local Config = {
 
     ShowFovCircle = true,
     FovColor = Color3.fromRGB(255, 255, 255),
+    FovRainbow = false,
+    RainbowSpeed = 0.3, -- hue cycles per second, shared by every rainbow option
 
     Ui = {
         Enabled = true,
@@ -58,10 +60,19 @@ local Config = {
         Prediction = 0,       -- seconds of target velocity added to the aim point, uncalibrated
     },
 
-    -- "Silent" here = flick mode: camera is snapped to the target only between
-    -- SnapPriority and RestorePriority while you are firing, then restored.
+    -- Silent aim. Mode "Redirect" rewrites the game's own workspace raycast while you fire
+    -- (needs executor metatable APIs, falls back to "Flick" if they are missing).
+    -- Mode "Flick" snaps the camera between SnapPriority and RestorePriority while you fire.
     Silent = {
         Enabled = true,
+        Mode = "Redirect",
+        Probe = false,          -- warn once per raycast method the game itself calls on workspace
+        Methods = {             -- which workspace methods Redirect rewrites
+            Raycast = true,
+            FindPartOnRay = true,
+            FindPartOnRayWithIgnoreList = true,
+            FindPartOnRayWithWhitelist = true,
+        },
         FovPixels = 200,
         AimPart = "Head",
         WallCheck = true,
@@ -71,7 +82,7 @@ local Config = {
         Prediction = 0,
         SnapPriority = Enum.RenderPriority.Camera.Value + 2,
         RestorePriority = Enum.RenderPriority.Last.Value,
-        TriggerFlickSeconds = 0.08,                        -- flick window after a triggerbot shot
+        TriggerFlickSeconds = 0.08,                        -- armed window after a triggerbot shot
     },
 
     Trigger = {
@@ -86,14 +97,20 @@ local Config = {
         ShowTeammates = false,
         MaxDistance = 1500,     -- studs
         Box = true,
+        BoxFill = false,
+        BoxFillTransparency = 0.8,
         Name = true,
         Distance = true,
         Health = true,
         HeldTool = false,       -- shows the first Tool in the character, if the game uses Tools
+        Skeleton = false,       -- draws only bones whose parts exist (R15 or R6 names)
         Tracers = false,
         TracerOrigin = "Bottom",
+        OffscreenArrows = false,
+        ArrowRadius = 140,      -- pixels from screen center
         Chams = false,
         ChamsFillTransparency = 0.5,
+        Rainbow = false,
         EnemyColor = Color3.fromRGB(255, 70, 70),
         TeamColor = Color3.fromRGB(70, 160, 255),
     },
@@ -103,13 +120,27 @@ local Config = {
         Length = 8,
         Gap = 4,
         Thickness = 2,
+        Dot = false,
+        DotSize = 3,
+        Outline = true,
+        Rainbow = false,
         Color = Color3.fromRGB(0, 255, 140),
+    },
+
+    Vignette = {
+        Enabled = false,
+        Intensity = 0.55,       -- 0 = invisible, 1 = solid at the screen edge
+        Size = 0.28,            -- fraction of the screen the fade covers from each edge
+        Color = Color3.fromRGB(0, 0, 0),
     },
 
     Bar = {
         Enabled = true,
         ShowFps = true,
         ShowPing = true,
+        ShowSpeed = false,
+        ShowPlayers = false,
+        ShowClock = false,
     },
 
     -- Larp only changes what the info bar shows on your own screen.
@@ -125,12 +156,78 @@ local Config = {
         NoFog = false,
         Bhop = false,
     },
+
+    -- Client-side particles that follow the camera. Speeds are UNCALIBRATED.
+    Weather = {
+        Enabled = true,
+        Type = "Snow",          -- "Snow", "Ash", "Embers", "Petals" or "Confetti"
+        Rate = 150,             -- particles per second
+        SpeedScale = 1,         -- multiplies the preset fall / rise speed
+        SizeScale = 1,          -- multiplies the preset particle size
+        Wind = 0,               -- studs/second along world X, negative = other way
+        Area = 120,             -- studs across the spawn area
+        Height = 60,            -- studs above (or below, for Embers) the camera
+        Transparency = 0.1,
+        CustomColor = false,    -- false = use the preset's color
+        Color = Color3.fromRGB(255, 255, 255),
+        Texture = "",           -- optional: digits or rbxassetid://digits; empty = default particle texture
+    },
+
+    Effects = {
+        ColorCorrection = { Enabled = false, Brightness = 0, Contrast = 0, Saturation = 0, Tint = Color3.fromRGB(255, 255, 255) },
+        Bloom = { Enabled = false, Intensity = 0.4, Size = 24, Threshold = 0.8 },
+        SunRays = { Enabled = false, Intensity = 0.25, Spread = 1 },
+        TimeOfDay = { Enabled = false, ClockTime = 14 },
+    },
+
+    -- Custom sky. Image ids are digits or rbxassetid://digits; empty = Roblox default texture.
+    -- Star/sun/moon defaults are typed from memory of Roblox's Sky defaults.
+    Sky = {
+        Enabled = false,
+        HideOriginal = true,    -- parks the game's own Sky in nil while ours is active
+        AllFaces = "",          -- one image id applied to all six faces when non-empty
+        Faces = { Back = "", Down = "", Front = "", Left = "", Right = "", Up = "" },
+        StarCount = 3000,
+        SunSize = 21,
+        MoonSize = 11,
+        CelestialBodies = true,
+        Orientation = 0,        -- degrees around the vertical axis
+    },
+
+    -- Values below are my own starting choices, not read from the game.
+    Atmosphere = {
+        Enabled = false,
+        Density = 0.3,
+        Offset = 0.25,
+        Color = Color3.fromRGB(199, 199, 199),
+        Decay = Color3.fromRGB(106, 112, 125),
+        Glare = 0,
+        Haze = 0,
+    },
+
+    LightColors = {
+        Enabled = false,
+        ColorShiftTop = Color3.fromRGB(0, 0, 0),
+        ColorShiftBottom = Color3.fromRGB(0, 0, 0),
+        Exposure = 0,
+    },
+
+    Utility = {
+        AntiAfk = false,
+        InfiniteJump = false,
+        WalkSpeedOverride = false,
+        WalkSpeed = 16,         -- uncalibrated; the game or server may reset it
+        JumpOverride = false,
+        JumpPower = 50,         -- uncalibrated
+    },
 }
 
 local FallbackAimPart = "HumanoidRootPart"
 local AimPartChoices = { "Head", "HumanoidRootPart", "UpperTorso", "Torso" } -- missing part falls back to HumanoidRootPart
 local PriorityChoices = { "Crosshair", "Distance" }
 local TracerOriginChoices = { "Bottom", "Center", "Top" }
+local WeatherTypeChoices = { "Snow", "Ash", "Embers", "Petals", "Confetti" }
+local SilentModeChoices = { "Redirect", "Flick" }
 
 -- Executor API, captured once. nil = the feature that needs it is gated off.
 local Api = {
@@ -138,6 +235,12 @@ local Api = {
     mouse1press = mouse1press,
     mouse1release = mouse1release,
     Drawing = Drawing,
+    getrawmetatable = getrawmetatable,
+    setreadonly = setreadonly,
+    getnamecallmethod = getnamecallmethod,
+    setnamecallmethod = setnamecallmethod, -- optional
+    checkcaller = checkcaller,
+    newcclosure = newcclosure,
 }
 
 local VirtualInputManager = nil
@@ -155,8 +258,10 @@ local State = {
     AimbotHeld = false,      -- fallback hold tracking, used only when Ui == nil
     FireHeld = false,
     ShotFlick = false,       -- result of this shot's HitChance roll
-    FlickUntil = 0,          -- os.clock() deadline for triggerbot-driven flicks
+    FlickUntil = 0,          -- os.clock() deadline for triggerbot-driven silent aim
     PendingRestore = nil,    -- CFrame saved by the snap step, consumed by the restore step
+    SilentAimPosition = nil, -- Vector3 the redirect hook aims at, nil = hook passes everything through
+    ProbeSeen = {},          -- raycast method name -> true once the probe logged it
     TriggerSeenAt = nil,
     TriggerLastFire = 0,
     Unloaded = false,
@@ -168,6 +273,18 @@ local State = {
     OriginalFov = nil,
     SavedBright = nil,
     SavedFog = nil,
+    SavedTime = nil,
+    SavedLightColors = nil,
+    SavedSpeed = nil,        -- { Humanoid, Value } while the walk speed override is active
+    SavedJump = nil,         -- { Humanoid, UseJumpPower, Value } while the jump override is active
+}
+
+-- Redirect hook bookkeeping. Once installed it is never removed, only passed through.
+local Redirect = {
+    Installed = false,
+    Attempted = false,
+    Original = nil,
+    Replacement = nil,
 }
 
 local Ui = nil -- { Library = ..., Options = ... } once Linoria loaded and built successfully
@@ -181,6 +298,13 @@ local function connect(signal, handler)
     State.Connections[#State.Connections + 1] = signal:Connect(handler)
 end
 
+local function warnOnce(key, message)
+    if not State.Reported[key] then
+        State.Reported[key] = true
+        warn("[ArsenalAssist] " .. message)
+    end
+end
+
 -- Pure helpers ---------------------------------------------------------------
 
 local function isFiniteVector(v)
@@ -190,6 +314,51 @@ end
 
 local function trim(text)
     return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Returns nil (empty input), a content string, or false (invalid input).
+local function resolveTexture(text)
+    local trimmed = trim(text or "")
+    if trimmed == "" then
+        return nil
+    end
+    if trimmed:match("^%d+$") then
+        return "rbxassetid://" .. trimmed
+    end
+    if trimmed:match("^rbxassetid://%d+$") then
+        return trimmed
+    end
+    return false
+end
+
+local function rainbowColor()
+    return Color3.fromHSV((os.clock() * Config.RainbowSpeed) % 1, 1, 1)
+end
+
+-- Rewrites the ray arguments of a workspace raycast call so it points at aimPosition.
+-- args is the table.pack of the call's arguments and is mutated in place.
+-- Returns true when the arguments were rewritten. No game access, so it is checkable offline.
+local function redirectArgs(method, aimPosition, args)
+    if method == "Raycast" then
+        local origin, direction = args[1], args[2]
+        if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" and direction.Magnitude > 0 then
+            local toTarget = aimPosition - origin
+            if toTarget.Magnitude > 0 then
+                args[2] = toTarget.Unit * math.max(direction.Magnitude, toTarget.Magnitude)
+                return true
+            end
+        end
+    else
+        local ray = args[1]
+        if typeof(ray) == "Ray" then
+            local toTarget = aimPosition - ray.Origin
+            if toTarget.Magnitude > 0 then
+                args[1] = Ray.new(ray.Origin, toTarget.Unit * math.max(ray.Direction.Magnitude, toTarget.Magnitude))
+                return true
+            end
+        end
+    end
+    return false
 end
 
 local function isEnemy(player)
@@ -292,6 +461,120 @@ local function isAimbotHeld()
     return State.AimbotHeld
 end
 
+-- Silent aim: redirect hook ---------------------------------------------------
+
+-- Replaces the game metatable's __namecall with a wrapper. Runs once, on first need.
+-- Publishes only after every step succeeded and rolls back on failure.
+local function installRedirect()
+    if Redirect.Installed or Redirect.Attempted then
+        return
+    end
+    Redirect.Attempted = true
+
+    local missing = {}
+    for _, name in ipairs({ "getrawmetatable", "setreadonly", "getnamecallmethod", "checkcaller", "newcclosure" }) do
+        if type(Api[name]) ~= "function" then
+            missing[#missing + 1] = name
+        end
+    end
+    if #missing > 0 then
+        warn("[ArsenalAssist] silent redirect gated off, missing executor API: "
+            .. table.concat(missing, ", ") .. " (flick mode is used instead)")
+        return
+    end
+
+    local ok, err = pcall(function()
+        local metatable = Api.getrawmetatable(game)
+        local original = metatable.__namecall
+        if type(original) ~= "function" then
+            error("game metatable has no __namecall function")
+        end
+
+        local replacement = Api.newcclosure(function(self, ...)
+            -- Must be the first call: later calls can overwrite the namecall method.
+            local method = Api.getnamecallmethod()
+
+            if type(method) == "string" and self == Workspace
+                and not State.Unloaded and not Api.checkcaller() then
+                if Config.Silent.Probe and not State.ProbeSeen[method]
+                    and (string.find(method, "Raycast", 1, true) or string.find(method, "FindPartOnRay", 1, true)) then
+                    State.ProbeSeen[method] = true
+                    warn("[ArsenalAssist][probe] game code called workspace:" .. method)
+                end
+
+                local aimPosition = State.SilentAimPosition
+                if aimPosition and Config.Silent.Methods[method] then
+                    local args = table.pack(...)
+                    local rewrote, redirected = pcall(redirectArgs, method, aimPosition, args)
+                    if rewrote and redirected then
+                        if Api.setnamecallmethod then
+                            Api.setnamecallmethod(method)
+                        end
+                        return original(self, table.unpack(args, 1, args.n))
+                    end
+                end
+            end
+
+            if type(method) == "string" and Api.setnamecallmethod then
+                Api.setnamecallmethod(method)
+            end
+            return original(self, ...)
+        end)
+
+        Api.setreadonly(metatable, false)
+        local assigned, assignErr = pcall(function()
+            metatable.__namecall = replacement
+        end)
+        if assigned and metatable.__namecall ~= replacement then
+            pcall(function() metatable.__namecall = original end)
+            assigned, assignErr = false, "__namecall assignment did not stick"
+        end
+        pcall(Api.setreadonly, metatable, true)
+        if not assigned then
+            error(assignErr)
+        end
+
+        Redirect.Original = original
+        Redirect.Replacement = replacement
+        Redirect.Installed = true
+    end)
+
+    if not ok then
+        warn("[ArsenalAssist] silent redirect install failed, flick mode is used instead: " .. tostring(err))
+    end
+end
+
+-- "Redirect" only when the hook is actually installed, otherwise "Flick".
+local function silentMode()
+    if Config.Silent.Mode == "Redirect" and Redirect.Installed then
+        return "Redirect"
+    end
+    return "Flick"
+end
+
+-- Sets (or clears) the point the hook aims at. Armed only while a shot is in progress.
+local function refreshSilentTarget(camera)
+    local cfg = Config.Silent
+    State.SilentAimPosition = nil
+    if State.Unloaded or not cfg.Enabled or cfg.Mode ~= "Redirect" then
+        return
+    end
+    installRedirect()
+    if not Redirect.Installed then
+        return
+    end
+    if not State.ShotFlick or not (State.FireHeld or os.clock() < State.FlickUntil) then
+        return
+    end
+    if not State.WindowFocused then
+        return
+    end
+    local part = selectTarget(camera, cfg.FovPixels, cfg.AimPart, cfg.WallCheck, cfg.MaxDistance, cfg.Priority)
+    if part then
+        State.SilentAimPosition = getAimPosition(part, cfg.Prediction)
+    end
+end
+
 -- Triggerbot -----------------------------------------------------------------
 
 local function canFire()
@@ -346,6 +629,7 @@ local function updateTrigger(camera)
         State.TriggerLastFire = now
         State.FlickUntil = now + Config.Silent.TriggerFlickSeconds
         rollShot()
+        refreshSilentTarget(camera) -- arm the redirect before the click reaches the game
         fireOnce(camera)
     end
 end
@@ -366,7 +650,7 @@ local function updateAimbot(camera)
     camera.CFrame = current:Lerp(goal, math.clamp(cfg.Smoothing, 0.01, 1))
 end
 
--- Flick "silent" aim ------------------------------------------------------------
+-- Silent aim: flick mode ---------------------------------------------------------
 
 local function restoreStep()
     local saved = State.PendingRestore
@@ -382,7 +666,7 @@ end
 
 local function snapStep()
     local cfg = Config.Silent
-    if State.Unloaded or not cfg.Enabled or not State.ShotFlick then
+    if State.Unloaded or not cfg.Enabled or silentMode() ~= "Flick" or not State.ShotFlick then
         return
     end
     if not (State.FireHeld or os.clock() < State.FlickUntil) then
@@ -437,7 +721,7 @@ end
 
 local overlay = createOverlayGui()
 if not overlay then
-    warn("[ArsenalAssist] could not create the overlay ScreenGui, ESP / crosshair / info bar are off")
+    warn("[ArsenalAssist] could not create the overlay ScreenGui, ESP / crosshair / vignette / info bar are off")
 end
 
 local function newFrame(parent, name)
@@ -479,6 +763,48 @@ local function setLine(frame, from, to, thickness, color)
     frame.Visible = true
 end
 
+-- Vignette (four edge gradients, ZIndex 0 so everything else draws above it) ---------
+
+local vignetteFrames = {}
+if overlay then
+    -- order: top, bottom, left, right; rotation = the edge each gradient starts from
+    for index, rotation in ipairs({ 90, 270, 0, 180 }) do
+        local frame = newFrame(overlay, "Vignette" .. index)
+        frame.ZIndex = 0
+        frame.BackgroundColor3 = Color3.new(0, 0, 0)
+        frame.BackgroundTransparency = 0
+        local gradient = Instance.new("UIGradient")
+        gradient.Rotation = rotation
+        gradient.Parent = frame
+        vignetteFrames[index] = { Frame = frame, Gradient = gradient }
+    end
+end
+
+local function updateVignette()
+    if not overlay then
+        return
+    end
+    local cfg = Config.Vignette
+    for index, entry in ipairs(vignetteFrames) do
+        entry.Frame.Visible = cfg.Enabled
+        if cfg.Enabled then
+            local size = cfg.Size
+            entry.Frame.BackgroundColor3 = cfg.Color
+            entry.Gradient.Transparency = NumberSequence.new({
+                NumberSequenceKeypoint.new(0, 1 - cfg.Intensity),
+                NumberSequenceKeypoint.new(1, 1),
+            })
+            if index <= 2 then
+                entry.Frame.Size = UDim2.fromScale(1, size)
+                entry.Frame.Position = UDim2.fromScale(0, index == 1 and 0 or 1 - size)
+            else
+                entry.Frame.Size = UDim2.fromScale(size, 1)
+                entry.Frame.Position = UDim2.fromScale(index == 3 and 0 or 1 - size, 0)
+            end
+        end
+    end
+end
+
 -- ESP ------------------------------------------------------------------------
 
 local CornerSigns = {}
@@ -489,6 +815,19 @@ for _, x in ipairs({ -1, 1 }) do
         end
     end
 end
+
+-- Bone pairs by part name; a pair is skipped when either part is missing.
+local R15Bones = {
+    { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+}
+local R6Bones = {
+    { "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+}
 
 -- Screen-space bounding rectangle of a character, or nil if any corner is behind the camera.
 local function projectBox(camera, character)
@@ -539,6 +878,14 @@ local function createEsp(player)
 
     local tracer = newFrame(holder, "Tracer")
 
+    local bones = {}
+    for index = 1, #R15Bones do
+        bones[index] = newFrame(holder, "Bone" .. index)
+    end
+
+    -- Lives on the overlay, not the holder, because it shows while the holder is hidden.
+    local arrow = newFrame(overlay, "Arrow_" .. player.Name)
+
     return {
         Holder = holder,
         Box = box,
@@ -546,6 +893,8 @@ local function createEsp(player)
         HealthBack = healthBack,
         HealthFill = healthFill,
         Tracer = tracer,
+        Bones = bones,
+        Arrow = arrow,
         NameLabel = newLabel(holder, "Name", Vector2.new(0.5, 1)),
         InfoLabel = newLabel(holder, "Info", Vector2.new(0.5, 0)),
         Highlight = nil,
@@ -557,11 +906,13 @@ local function destroyEsp(esp)
         esp.Highlight:Destroy()
         esp.Highlight = nil
     end
+    esp.Arrow:Destroy()
     esp.Holder:Destroy()
 end
 
 local function hideEsp(esp)
     esp.Holder.Visible = false
+    esp.Arrow.Visible = false
     if esp.Highlight then
         esp.Highlight.Enabled = false
     end
@@ -592,6 +943,47 @@ local function updateChams(esp, character, color)
     highlight.OutlineTransparency = 0
 end
 
+local function updateSkeleton(camera, esp, character, color)
+    local bones = character:FindFirstChild("UpperTorso") and R15Bones or R6Bones
+    for index, frame in ipairs(esp.Bones) do
+        local drawn = false
+        local pair = bones[index]
+        if pair then
+            local partA = character:FindFirstChild(pair[1])
+            local partB = character:FindFirstChild(pair[2])
+            if partA and partB then
+                local screenA = camera:WorldToViewportPoint(partA.Position)
+                local screenB = camera:WorldToViewportPoint(partB.Position)
+                if screenA.Z > 0 and screenB.Z > 0 then
+                    setLine(frame, Vector2.new(screenA.X, screenA.Y), Vector2.new(screenB.X, screenB.Y), 1, color)
+                    drawn = true
+                end
+            end
+        end
+        frame.Visible = drawn
+    end
+end
+
+local function hideSkeleton(esp)
+    for _, frame in ipairs(esp.Bones) do
+        frame.Visible = false
+    end
+end
+
+-- Short line on a circle around screen center, pointing toward an off-screen player.
+local function updateArrow(camera, viewport, esp, worldPosition, color)
+    local relative = camera.CFrame:PointToObjectSpace(worldPosition)
+    local flat = Vector2.new(relative.X, relative.Z) -- forward (-Z) maps to screen up
+    if flat.Magnitude < 1e-3 then
+        esp.Arrow.Visible = false
+        return
+    end
+    local direction = flat.Unit
+    local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
+    local radius = Config.Esp.ArrowRadius
+    setLine(esp.Arrow, center + direction * radius, center + direction * (radius + 18), 3, color)
+end
+
 local function updateEspPlayer(camera, viewport, player, esp)
     local cfg = Config.Esp
     local character = getAliveCharacter(player)
@@ -615,23 +1007,38 @@ local function updateEspPlayer(camera, viewport, player, esp)
         return
     end
 
-    local color = enemy and cfg.EnemyColor or cfg.TeamColor
+    local color = cfg.Rainbow and rainbowColor() or (enemy and cfg.EnemyColor or cfg.TeamColor)
     updateChams(esp, character, color)
 
     local left, top, right, bottom = projectBox(camera, character)
     if not left then
         esp.Holder.Visible = false -- off-screen or behind the camera, chams stay
+        if cfg.OffscreenArrows then
+            updateArrow(camera, viewport, esp, root.Position, color)
+        else
+            esp.Arrow.Visible = false
+        end
         return
     end
+    esp.Arrow.Visible = false
     esp.Holder.Visible = true
 
     local width, height = right - left, bottom - top
     local centerX = (left + right) / 2
 
-    esp.Box.Visible = cfg.Box
+    esp.Box.Visible = cfg.Box or cfg.BoxFill
     esp.Box.Position = UDim2.fromOffset(left, top)
     esp.Box.Size = UDim2.fromOffset(width, height)
+    esp.Box.BackgroundColor3 = color
+    esp.Box.BackgroundTransparency = cfg.BoxFill and cfg.BoxFillTransparency or 1
     esp.BoxStroke.Color = color
+    esp.BoxStroke.Enabled = cfg.Box
+
+    if cfg.Skeleton then
+        updateSkeleton(camera, esp, character, color)
+    else
+        hideSkeleton(esp)
+    end
 
     local humanoid = character:FindFirstChildOfClass("Humanoid")
     if cfg.Health and humanoid and humanoid.MaxHealth > 0 then
@@ -724,12 +1131,19 @@ end)
 
 -- Custom crosshair -----------------------------------------------------------
 
-local crosshairFrames = {}
+local crosshairFrames = {}   -- 1-4 = arms, 5 = center dot
+local crosshairStrokes = {}
 if overlay then
-    for index = 1, 4 do
+    for index = 1, 5 do
         local frame = newFrame(overlay, "Crosshair" .. index)
         frame.BackgroundTransparency = 0
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.new(0, 0, 0)
+        stroke.Thickness = 1
+        stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        stroke.Parent = frame
         crosshairFrames[index] = frame
+        crosshairStrokes[index] = stroke
     end
 end
 
@@ -743,9 +1157,11 @@ local function updateCrosshair(camera)
         return
     end
     local cfg = Config.Crosshair
-    for _, frame in ipairs(crosshairFrames) do
-        frame.Visible = cfg.Enabled
-        frame.BackgroundColor3 = cfg.Color
+    local color = cfg.Rainbow and rainbowColor() or cfg.Color
+    for index, frame in ipairs(crosshairFrames) do
+        frame.Visible = cfg.Enabled and (index <= 4 or cfg.Dot)
+        frame.BackgroundColor3 = color
+        crosshairStrokes[index].Enabled = cfg.Outline
     end
     if not cfg.Enabled then
         return
@@ -757,6 +1173,7 @@ local function updateCrosshair(camera)
     placeFrame(crosshairFrames[2], cx - thickness / 2, cy + gap, thickness, length)          -- bottom
     placeFrame(crosshairFrames[3], cx - gap - length, cy - thickness / 2, length, thickness) -- left
     placeFrame(crosshairFrames[4], cx + gap, cy - thickness / 2, length, thickness)          -- right
+    placeFrame(crosshairFrames[5], cx - cfg.DotSize / 2, cy - cfg.DotSize / 2, cfg.DotSize, cfg.DotSize)
 end
 
 -- Info bar + larp ------------------------------------------------------------
@@ -898,11 +1315,12 @@ local function updateBar(deltaTime)
     end
     State.BarLastUpdate = now
 
+    local cfg = Config.Bar
     local parts = {}
-    if Config.Bar.ShowFps then
+    if cfg.ShowFps then
         parts[#parts + 1] = string.format("%d fps", math.floor(State.Fps + 0.5))
     end
-    if Config.Bar.ShowPing then
+    if cfg.ShowPing then
         local ok, ping = pcall(function()
             return LocalPlayer:GetNetworkPing()
         end)
@@ -910,11 +1328,25 @@ local function updateBar(deltaTime)
             parts[#parts + 1] = string.format("%d ms", math.floor(ping * 1000 + 0.5))
         end
     end
+    if cfg.ShowSpeed then
+        local character = LocalPlayer.Character
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if root then
+            local velocity = root.AssemblyLinearVelocity
+            parts[#parts + 1] = string.format("%d stud/s", math.floor(Vector3.new(velocity.X, 0, velocity.Z).Magnitude + 0.5))
+        end
+    end
+    if cfg.ShowPlayers then
+        parts[#parts + 1] = string.format("%d players", #Players:GetPlayers())
+    end
+    if cfg.ShowClock then
+        parts[#parts + 1] = os.date("%H:%M")
+    end
     bar.StatLabel.Text = table.concat(parts, "  |  ")
     bar.StatLabel.Visible = #parts > 0
 end
 
--- Misc (camera FOV, world, movement) ------------------------------------------
+-- Misc (camera FOV, fullbright, fog, bunny hop) -------------------------------
 
 local function restoreFov()
     local camera = Workspace.CurrentCamera
@@ -928,7 +1360,6 @@ local function restoreBright()
     local saved = State.SavedBright
     if saved then
         Lighting.Brightness = saved.Brightness
-        Lighting.ClockTime = saved.ClockTime
         Lighting.GlobalShadows = saved.GlobalShadows
         Lighting.Ambient = saved.Ambient
         Lighting.OutdoorAmbient = saved.OutdoorAmbient
@@ -945,10 +1376,29 @@ local function restoreFog()
     State.SavedFog = nil
 end
 
+local function restoreTime()
+    if State.SavedTime ~= nil then
+        Lighting.ClockTime = State.SavedTime
+    end
+    State.SavedTime = nil
+end
+
+local function restoreLightColors()
+    local saved = State.SavedLightColors
+    if saved then
+        Lighting.ColorShift_Top = saved.Top
+        Lighting.ColorShift_Bottom = saved.Bottom
+        Lighting.ExposureCompensation = saved.Exposure
+    end
+    State.SavedLightColors = nil
+end
+
 local function restoreMisc()
     restoreFov()
     restoreBright()
     restoreFog()
+    restoreTime()
+    restoreLightColors()
 end
 
 local function updateMisc(camera)
@@ -967,14 +1417,12 @@ local function updateMisc(camera)
         if not State.SavedBright then
             State.SavedBright = {
                 Brightness = Lighting.Brightness,
-                ClockTime = Lighting.ClockTime,
                 GlobalShadows = Lighting.GlobalShadows,
                 Ambient = Lighting.Ambient,
                 OutdoorAmbient = Lighting.OutdoorAmbient,
             }
         end
         Lighting.Brightness = 2
-        Lighting.ClockTime = 14
         Lighting.GlobalShadows = false
         Lighting.Ambient = Color3.fromRGB(178, 178, 178)
         Lighting.OutdoorAmbient = Color3.fromRGB(178, 178, 178)
@@ -999,6 +1447,463 @@ local function updateMisc(camera)
         if humanoid and humanoid.Health > 0 and humanoid.FloorMaterial ~= Enum.Material.Air then
             humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
         end
+    end
+end
+
+-- Weather (client-side particles following the camera) -------------------------
+
+-- Direction -1 = falls, +1 = rises. Speeds are studs/second terminal velocity (UNCALIBRATED).
+-- Color may be a Color3 or a ColorSequence.
+local WeatherPresets = {
+    Snow = {
+        Direction = -1, FallSpeed = 7, Size = 0.35, Drag = 2,
+        Color = Color3.fromRGB(255, 255, 255), LightEmission = 0.25, LightInfluence = 0.4, Spin = 60,
+    },
+    Ash = {
+        Direction = -1, FallSpeed = 3, Size = 0.3, Drag = 2,
+        Color = Color3.fromRGB(140, 140, 140), LightEmission = 0, LightInfluence = 0.8, Spin = 25,
+    },
+    Embers = {
+        Direction = 1, FallSpeed = 5, Size = 0.25, Drag = 2,
+        Color = Color3.fromRGB(255, 150, 60), LightEmission = 1, LightInfluence = 0, Spin = 0,
+    },
+    Petals = {
+        Direction = -1, FallSpeed = 2.5, Size = 0.4, Drag = 2,
+        Color = Color3.fromRGB(255, 170, 200), LightEmission = 0.1, LightInfluence = 0.6, Spin = 90,
+    },
+    Confetti = {
+        Direction = -1, FallSpeed = 4, Size = 0.35, Drag = 2,
+        Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 90, 90)),
+            ColorSequenceKeypoint.new(0.25, Color3.fromRGB(255, 220, 80)),
+            ColorSequenceKeypoint.new(0.5, Color3.fromRGB(90, 220, 120)),
+            ColorSequenceKeypoint.new(0.75, Color3.fromRGB(90, 160, 255)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(220, 110, 255)),
+        }),
+        LightEmission = 0.2, LightInfluence = 0.3, Spin = 180,
+    },
+}
+
+local Weather = {
+    Part = nil,
+    Emitter = nil,
+    Signature = nil,
+    DriftX = 0,
+    DefaultTexture = "",
+}
+
+local function weatherSignature()
+    local w = Config.Weather
+    return table.concat({
+        w.Type, w.Rate, w.SpeedScale, w.SizeScale, w.Wind, w.Area, w.Height, w.Transparency,
+        tostring(w.CustomColor), tostring(w.Color), w.Texture,
+    }, "|")
+end
+
+local function destroyWeather()
+    if Weather.Part then
+        Weather.Part:Destroy()
+    end
+    Weather.Part = nil
+    Weather.Emitter = nil
+    Weather.Signature = nil
+end
+
+local function createWeather()
+    local part = Instance.new("Part")
+    part.Name = "ArsenalAssistWeather"
+    part.Anchored = true
+    part.CanCollide = false
+    part.CanQuery = false -- raycasts (aimbot wall check, triggerbot, the game's own) ignore it
+    part.CanTouch = false
+    part.CastShadow = false
+    part.Transparency = 1
+    part.Size = Vector3.new(100, 1, 100)
+    part.Parent = Workspace
+
+    local emitter = Instance.new("ParticleEmitter")
+    emitter.Name = "Flakes"
+    emitter.Shape = Enum.ParticleEmitterShape.Box
+    emitter.ShapeStyle = Enum.ParticleEmitterShapeStyle.Volume
+    emitter.Orientation = Enum.ParticleOrientation.FacingCamera
+    emitter.Speed = NumberRange.new(0, 0) -- motion comes from Acceleration + Drag, not initial speed
+    emitter.SpreadAngle = Vector2.new(0, 0)
+    emitter.LockedToPart = false          -- flakes stay in the world when the camera moves
+    emitter.Parent = part
+
+    Weather.Part = part
+    Weather.Emitter = emitter
+    Weather.DefaultTexture = emitter.Texture
+    Weather.Signature = nil
+end
+
+local function applyWeatherConfig()
+    local cfg = Config.Weather
+    local preset = WeatherPresets[cfg.Type] or WeatherPresets.Snow
+    local emitter = Weather.Emitter
+
+    local fall = preset.FallSpeed * cfg.SpeedScale
+    local drag = preset.Drag
+    -- Particles should live about as long as the trip from the spawn box to just past the camera.
+    local life = math.clamp((cfg.Height + 10) / math.max(fall, 0.5) * 1.15, 1, 40)
+    local size = preset.Size * cfg.SizeScale
+    local transparency = cfg.Transparency
+    local color = cfg.CustomColor and cfg.Color or preset.Color
+
+    Weather.Part.Size = Vector3.new(cfg.Area, 1, cfg.Area)
+    Weather.DriftX = -cfg.Wind * life * 0.45 -- start upwind so the drift stays centered on the camera
+
+    emitter.Rate = cfg.Rate
+    emitter.Lifetime = NumberRange.new(life * 0.8, life)
+    emitter.Drag = drag
+    -- With drag, constant acceleration settles at velocity = acceleration / drag.
+    emitter.Acceleration = Vector3.new(cfg.Wind * drag, preset.Direction * fall * drag, 0)
+    emitter.EmissionDirection = (preset.Direction < 0) and Enum.NormalId.Bottom or Enum.NormalId.Top
+    emitter.Size = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, size, size * 0.4),
+        NumberSequenceKeypoint.new(1, size, size * 0.4),
+    })
+    emitter.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 1),
+        NumberSequenceKeypoint.new(0.08, transparency),
+        NumberSequenceKeypoint.new(0.85, transparency),
+        NumberSequenceKeypoint.new(1, 1),
+    })
+    emitter.Color = (typeof(color) == "ColorSequence") and color or ColorSequence.new(color)
+    emitter.LightEmission = preset.LightEmission
+    emitter.LightInfluence = preset.LightInfluence
+    emitter.Rotation = NumberRange.new(0, 360)
+    emitter.RotSpeed = NumberRange.new(-preset.Spin, preset.Spin)
+
+    local texture = resolveTexture(cfg.Texture)
+    if texture == false then
+        warnOnce("weather texture", "weather: texture must be digits or rbxassetid://digits, using the default particle texture")
+        texture = nil
+    end
+    emitter.Texture = texture or Weather.DefaultTexture
+end
+
+local function updateWeather(camera)
+    if not Config.Weather.Enabled then
+        destroyWeather()
+        return
+    end
+    if not (Weather.Part and Weather.Part.Parent and Weather.Emitter) then
+        destroyWeather()
+        createWeather()
+    end
+    local signature = weatherSignature()
+    if signature ~= Weather.Signature then
+        applyWeatherConfig()
+        Weather.Signature = signature
+    end
+    local cameraPosition = camera.CFrame.Position
+    if not isFiniteVector(cameraPosition) then
+        return
+    end
+    local preset = WeatherPresets[Config.Weather.Type] or WeatherPresets.Snow
+    Weather.Part.CFrame = CFrame.new(
+        cameraPosition.X + Weather.DriftX,
+        cameraPosition.Y - preset.Direction * Config.Weather.Height,
+        cameraPosition.Z
+    )
+end
+
+-- Lighting effects (color grading, bloom, sun rays, time of day) -----------------
+
+local EffectClasses = {
+    ColorCorrection = "ColorCorrectionEffect",
+    Bloom = "BloomEffect",
+    SunRays = "SunRaysEffect",
+}
+local EffectInstances = {}
+
+local function ensureEffect(key)
+    local effect = EffectInstances[key]
+    if effect and effect.Parent == Lighting then
+        return effect
+    end
+    effect = Instance.new(EffectClasses[key])
+    effect.Name = "ArsenalAssist" .. key
+    effect.Parent = Lighting
+    EffectInstances[key] = effect
+    return effect
+end
+
+local function setEffect(key, enabled, properties)
+    if enabled then
+        local effect = ensureEffect(key)
+        effect.Enabled = true
+        for name, value in pairs(properties) do
+            effect[name] = value
+        end
+    else
+        local effect = EffectInstances[key]
+        if effect then
+            effect.Enabled = false
+        end
+    end
+end
+
+local function destroyEffects()
+    for key, effect in pairs(EffectInstances) do
+        effect:Destroy()
+        EffectInstances[key] = nil
+    end
+end
+
+local function updateEffects()
+    local cfg = Config.Effects
+
+    local cc = cfg.ColorCorrection
+    setEffect("ColorCorrection", cc.Enabled, {
+        Brightness = cc.Brightness,
+        Contrast = cc.Contrast,
+        Saturation = cc.Saturation,
+        TintColor = cc.Tint,
+    })
+
+    local bloom = cfg.Bloom
+    setEffect("Bloom", bloom.Enabled, {
+        Intensity = bloom.Intensity,
+        Size = bloom.Size,
+        Threshold = bloom.Threshold,
+    })
+
+    local rays = cfg.SunRays
+    setEffect("SunRays", rays.Enabled, {
+        Intensity = rays.Intensity,
+        Spread = rays.Spread,
+    })
+
+    local timeOfDay = cfg.TimeOfDay
+    if timeOfDay.Enabled then
+        if State.SavedTime == nil then
+            State.SavedTime = Lighting.ClockTime
+        end
+        Lighting.ClockTime = timeOfDay.ClockTime
+    else
+        restoreTime()
+    end
+end
+
+-- Custom sky, atmosphere, light colors -------------------------------------------
+
+-- Instances this script moved out of Lighting; put back when the feature is disabled or on unload.
+local Parked = {}
+
+local function parkOriginals(className, keep)
+    for _, child in ipairs(Lighting:GetChildren()) do
+        if child:IsA(className) and child ~= keep then
+            Parked[#Parked + 1] = child
+            child.Parent = nil
+        end
+    end
+end
+
+local function restoreParked(className)
+    for index = #Parked, 1, -1 do
+        local child = Parked[index]
+        if child:IsA(className) then
+            table.remove(Parked, index)
+            pcall(function()
+                child.Parent = Lighting
+            end)
+        end
+    end
+end
+
+local SkyFaces = {
+    { Property = "SkyboxBk", Key = "Back" },
+    { Property = "SkyboxDn", Key = "Down" },
+    { Property = "SkyboxFt", Key = "Front" },
+    { Property = "SkyboxLf", Key = "Left" },
+    { Property = "SkyboxRt", Key = "Right" },
+    { Property = "SkyboxUp", Key = "Up" },
+}
+local SkyState = { Instance = nil, Signature = nil }
+
+local function skySignature(cfg)
+    local faces = cfg.Faces
+    return table.concat({
+        cfg.AllFaces, faces.Back, faces.Down, faces.Front, faces.Left, faces.Right, faces.Up,
+        cfg.StarCount, cfg.SunSize, cfg.MoonSize, tostring(cfg.CelestialBodies), cfg.Orientation,
+    }, "|")
+end
+
+local function buildSky(cfg)
+    local sky = Instance.new("Sky")
+    sky.Name = "ArsenalAssistSky"
+    local all = resolveTexture(cfg.AllFaces)
+    if all == false then
+        warnOnce("sky all faces", "sky: the all-faces id must be digits or rbxassetid://digits, ignoring it")
+        all = nil
+    end
+    for _, face in ipairs(SkyFaces) do
+        local texture = all
+        if texture == nil then
+            texture = resolveTexture(cfg.Faces[face.Key])
+        end
+        if texture == false then
+            warnOnce("sky face " .. face.Key, "sky: the " .. face.Key .. " id must be digits or rbxassetid://digits, ignoring it")
+        elseif texture then
+            sky[face.Property] = texture
+        end
+    end
+    sky.StarCount = cfg.StarCount
+    sky.SunAngularSize = cfg.SunSize
+    sky.MoonAngularSize = cfg.MoonSize
+    sky.CelestialBodiesShown = cfg.CelestialBodies
+    sky.SkyboxOrientation = Vector3.new(0, cfg.Orientation, 0)
+    return sky
+end
+
+local function destroySky()
+    if SkyState.Instance then
+        SkyState.Instance:Destroy()
+    end
+    SkyState.Instance = nil
+    SkyState.Signature = nil
+    restoreParked("Sky")
+end
+
+local function updateSky()
+    local cfg = Config.Sky
+    if not cfg.Enabled then
+        if SkyState.Instance then
+            destroySky()
+        else
+            restoreParked("Sky")
+        end
+        return
+    end
+    local signature = skySignature(cfg)
+    if signature ~= SkyState.Signature or not (SkyState.Instance and SkyState.Instance.Parent == Lighting) then
+        if SkyState.Instance then
+            SkyState.Instance:Destroy()
+        end
+        SkyState.Instance = buildSky(cfg)
+        SkyState.Instance.Parent = Lighting
+        SkyState.Signature = signature
+    end
+    if cfg.HideOriginal then
+        parkOriginals("Sky", SkyState.Instance)
+    else
+        restoreParked("Sky")
+    end
+end
+
+local AtmosphereState = { Instance = nil }
+
+local function destroyAtmosphere()
+    if AtmosphereState.Instance then
+        AtmosphereState.Instance:Destroy()
+    end
+    AtmosphereState.Instance = nil
+    restoreParked("Atmosphere")
+end
+
+local function updateAtmosphere()
+    local cfg = Config.Atmosphere
+    if not cfg.Enabled then
+        if AtmosphereState.Instance then
+            destroyAtmosphere()
+        else
+            restoreParked("Atmosphere")
+        end
+        return
+    end
+    local atmosphere = AtmosphereState.Instance
+    if not (atmosphere and atmosphere.Parent == Lighting) then
+        atmosphere = Instance.new("Atmosphere")
+        atmosphere.Name = "ArsenalAssistAtmosphere"
+        atmosphere.Parent = Lighting
+        AtmosphereState.Instance = atmosphere
+    end
+    parkOriginals("Atmosphere", atmosphere)
+    atmosphere.Density = cfg.Density
+    atmosphere.Offset = cfg.Offset
+    atmosphere.Color = cfg.Color
+    atmosphere.Decay = cfg.Decay
+    atmosphere.Glare = cfg.Glare
+    atmosphere.Haze = cfg.Haze
+end
+
+local function updateLightColors()
+    local cfg = Config.LightColors
+    if cfg.Enabled then
+        if not State.SavedLightColors then
+            State.SavedLightColors = {
+                Top = Lighting.ColorShift_Top,
+                Bottom = Lighting.ColorShift_Bottom,
+                Exposure = Lighting.ExposureCompensation,
+            }
+        end
+        Lighting.ColorShift_Top = cfg.ColorShiftTop
+        Lighting.ColorShift_Bottom = cfg.ColorShiftBottom
+        Lighting.ExposureCompensation = cfg.Exposure
+    else
+        restoreLightColors()
+    end
+end
+
+-- Movement overrides, infinite jump, anti-AFK ----------------------------------------
+
+local function localHumanoid()
+    local character = LocalPlayer.Character
+    return character and character:FindFirstChildOfClass("Humanoid") or nil
+end
+
+local function restoreMovement()
+    local speed = State.SavedSpeed
+    if speed and speed.Humanoid.Parent then
+        speed.Humanoid.WalkSpeed = speed.Value
+    end
+    State.SavedSpeed = nil
+    local jump = State.SavedJump
+    if jump and jump.Humanoid.Parent then
+        jump.Humanoid.UseJumpPower = jump.UseJumpPower
+        jump.Humanoid.JumpPower = jump.Value
+    end
+    State.SavedJump = nil
+end
+
+local function updateMovement()
+    local util = Config.Utility
+    local humanoid = localHumanoid()
+    if not humanoid then
+        State.SavedSpeed = nil
+        State.SavedJump = nil
+        return
+    end
+    -- A respawn gives a new Humanoid, so anything saved from the old one is dropped.
+    if State.SavedSpeed and State.SavedSpeed.Humanoid ~= humanoid then
+        State.SavedSpeed = nil
+    end
+    if State.SavedJump and State.SavedJump.Humanoid ~= humanoid then
+        State.SavedJump = nil
+    end
+
+    if util.WalkSpeedOverride then
+        if not State.SavedSpeed then
+            State.SavedSpeed = { Humanoid = humanoid, Value = humanoid.WalkSpeed }
+        end
+        humanoid.WalkSpeed = util.WalkSpeed
+    elseif State.SavedSpeed then
+        humanoid.WalkSpeed = State.SavedSpeed.Value
+        State.SavedSpeed = nil
+    end
+
+    if util.JumpOverride then
+        if not State.SavedJump then
+            State.SavedJump = { Humanoid = humanoid, UseJumpPower = humanoid.UseJumpPower, Value = humanoid.JumpPower }
+        end
+        humanoid.UseJumpPower = true
+        humanoid.JumpPower = util.JumpPower
+    elseif State.SavedJump then
+        humanoid.UseJumpPower = State.SavedJump.UseJumpPower
+        humanoid.JumpPower = State.SavedJump.Value
+        State.SavedJump = nil
     end
 end
 
@@ -1034,7 +1939,7 @@ local function updateCircle(camera)
         local viewport = camera.ViewportSize
         circle.Position = Vector2.new(viewport.X / 2, viewport.Y / 2)
         circle.Radius = radius
-        circle.Color = Config.FovColor
+        circle.Color = Config.FovRainbow and rainbowColor() or Config.FovColor
     end
 end
 
@@ -1044,9 +1949,8 @@ end
 -- can never take the others down or flood the console.
 local function guarded(name, fn, ...)
     local ok, err = pcall(fn, ...)
-    if not ok and not State.Reported[name] then
-        State.Reported[name] = true
-        warn("[ArsenalAssist] " .. name .. " failed (reported once): " .. tostring(err))
+    if not ok then
+        warnOnce(name, name .. " failed (reported once): " .. tostring(err))
     end
 end
 
@@ -1062,8 +1966,15 @@ local function visualsStep(deltaTime)
     guarded("circle", updateCircle, camera)
     guarded("esp", updateEsp, camera)
     guarded("crosshair", updateCrosshair, camera)
+    guarded("vignette", updateVignette)
     guarded("bar", updateBar, deltaTime)
     guarded("misc", updateMisc, camera)
+    guarded("weather", updateWeather, camera)
+    guarded("effects", updateEffects)
+    guarded("sky", updateSky)
+    guarded("atmosphere", updateAtmosphere)
+    guarded("light colors", updateLightColors)
+    guarded("movement", updateMovement)
 end
 
 -- Binds (or rebinds) snap, restore and visuals; called at start and when a priority slider moves.
@@ -1091,6 +2002,7 @@ local function unload()
     State.Unloaded = true
     State.AimbotHeld = false
     State.FireHeld = false
+    State.SilentAimPosition = nil -- the redirect hook, if installed, now passes everything through
     State.IdentityRequest = State.IdentityRequest + 1
     pcall(function() RunService:UnbindFromRenderStep("ArsenalAssist") end)
     pcall(function() RunService:UnbindFromRenderStep("ArsenalAssistSnap") end)
@@ -1104,6 +2016,11 @@ local function unload()
         destroyEsp(esp)
         EspObjects[player] = nil
     end
+    destroyWeather()
+    destroyEffects()
+    destroySky()
+    destroyAtmosphere()
+    restoreMovement()
     restoreMisc()
     if overlay then
         overlay:Destroy()
@@ -1131,6 +2048,8 @@ local function buildUi(Library, Options)
         Trigger = Window:AddTab("Trigger"),
         Esp = Window:AddTab("ESP"),
         Visuals = Window:AddTab("Visuals"),
+        World = Window:AddTab("World"),
+        Sky = Window:AddTab("Sky"),
         Misc = Window:AddTab("Misc"),
         Settings = Window:AddTab("Settings"),
     }
@@ -1155,6 +2074,13 @@ local function buildUi(Library, Options)
         control:OnChanged(function() tbl[key] = control.Value end)
         return control
     end
+    local function addInput(box, id, text, tbl, key, placeholder)
+        local control = box:AddInput(id, {
+            Default = tbl[key], Numeric = false, Finished = true, Text = text, Placeholder = placeholder,
+        })
+        control:OnChanged(function() tbl[key] = control.Value end)
+        return control
+    end
     -- host = a toggle or a label that supports AddColorPicker
     local function addColor(host, id, title, tbl, key)
         host:AddColorPicker(id, { Default = tbl[key], Title = title })
@@ -1173,28 +2099,34 @@ local function buildUi(Library, Options)
     addDropdown(aimBox, "AimbotPriority", "Target priority", Config.Aimbot, "Priority", PriorityChoices)
     addToggle(aimBox, "AimbotWall", "Wall check", Config.Aimbot, "WallCheck")
 
-    -- Flick
-    local flickBox = Tabs.Aim:AddRightGroupbox("Flick (silent-style)")
+    -- Silent aim
+    local flickBox = Tabs.Aim:AddRightGroupbox("Silent aim")
     local flickToggle = addToggle(flickBox, "FlickEnabled", "Enabled", Config.Silent, "Enabled")
-    flickToggle:AddKeyPicker("FlickKey", { Default = "F2", SyncToggleState = true, Mode = "Toggle", Text = "Flick toggle key", NoUI = false })
+    flickToggle:AddKeyPicker("FlickKey", { Default = "F2", SyncToggleState = true, Mode = "Toggle", Text = "Silent aim toggle key", NoUI = false })
+    addDropdown(flickBox, "SilentMode", "Method (Redirect needs hook APIs)", Config.Silent, "Mode", SilentModeChoices)
+    addToggle(flickBox, "SilentProbe", "Probe: log game raycast methods", Config.Silent, "Probe")
+    addToggle(flickBox, "SilentMRaycast", "Redirect Raycast", Config.Silent.Methods, "Raycast")
+    addToggle(flickBox, "SilentMFindRay", "Redirect FindPartOnRay", Config.Silent.Methods, "FindPartOnRay")
+    addToggle(flickBox, "SilentMFindIgnore", "Redirect FindPartOnRayWithIgnoreList", Config.Silent.Methods, "FindPartOnRayWithIgnoreList")
+    addToggle(flickBox, "SilentMFindWhite", "Redirect FindPartOnRayWithWhitelist", Config.Silent.Methods, "FindPartOnRayWithWhitelist")
     addSlider(flickBox, "FlickFov", "FOV (pixels)", Config.Silent, "FovPixels", 10, 800, 0)
     addSlider(flickBox, "FlickChance", "Hit chance (%)", Config.Silent, "HitChance", 0, 100, 0)
     addSlider(flickBox, "FlickDistance", "Max distance (studs)", Config.Silent, "MaxDistance", 50, 3000, 0)
-    addSlider(flickBox, "FlickWindow", "Trigger flick window (s)", Config.Silent, "TriggerFlickSeconds", 0.02, 0.3, 2)
+    addSlider(flickBox, "FlickWindow", "Armed window after trigger shot (s)", Config.Silent, "TriggerFlickSeconds", 0.02, 0.3, 2)
     addSlider(flickBox, "FlickPredict", "Prediction (seconds, uncalibrated)", Config.Silent, "Prediction", 0, 0.5, 2)
     addDropdown(flickBox, "FlickPart", "Aim part", Config.Silent, "AimPart", AimPartChoices)
     addDropdown(flickBox, "FlickPriority", "Target priority", Config.Silent, "Priority", PriorityChoices)
     addToggle(flickBox, "FlickWall", "Wall check", Config.Silent, "WallCheck")
 
     local snapSlider = flickBox:AddSlider("SnapPriority", {
-        Text = "Snap render priority", Default = Config.Silent.SnapPriority, Min = 0, Max = 2000, Rounding = 0, Compact = false,
+        Text = "Flick: snap render priority", Default = Config.Silent.SnapPriority, Min = 0, Max = 2000, Rounding = 0, Compact = false,
     })
     snapSlider:OnChanged(function()
         Config.Silent.SnapPriority = snapSlider.Value
         bindRenderSteps()
     end)
     local restoreSlider = flickBox:AddSlider("RestorePriority", {
-        Text = "Restore render priority", Default = Config.Silent.RestorePriority, Min = 0, Max = 2000, Rounding = 0, Compact = false,
+        Text = "Flick: restore render priority", Default = Config.Silent.RestorePriority, Min = 0, Max = 2000, Rounding = 0, Compact = false,
     })
     restoreSlider:OnChanged(function()
         Config.Silent.RestorePriority = restoreSlider.Value
@@ -1216,16 +2148,22 @@ local function buildUi(Library, Options)
     addToggle(espBox, "EspTeammates", "Show teammates", Config.Esp, "ShowTeammates")
     addSlider(espBox, "EspMaxDistance", "Max distance (studs)", Config.Esp, "MaxDistance", 50, 5000, 0)
     addToggle(espBox, "EspBox", "Box", Config.Esp, "Box")
+    addToggle(espBox, "EspBoxFill", "Filled box", Config.Esp, "BoxFill")
+    addSlider(espBox, "EspBoxFillAlpha", "Fill transparency", Config.Esp, "BoxFillTransparency", 0, 1, 2)
     addToggle(espBox, "EspName", "Name", Config.Esp, "Name")
     addToggle(espBox, "EspDistance", "Distance", Config.Esp, "Distance")
     addToggle(espBox, "EspHealth", "Health bar", Config.Esp, "Health")
     addToggle(espBox, "EspTool", "Held tool name", Config.Esp, "HeldTool")
+    addToggle(espBox, "EspSkeleton", "Skeleton", Config.Esp, "Skeleton")
     addToggle(espBox, "EspTracers", "Tracers", Config.Esp, "Tracers")
     addDropdown(espBox, "EspTracerOrigin", "Tracer origin", Config.Esp, "TracerOrigin", TracerOriginChoices)
+    addToggle(espBox, "EspArrows", "Off-screen arrows", Config.Esp, "OffscreenArrows")
+    addSlider(espBox, "EspArrowRadius", "Arrow radius (pixels)", Config.Esp, "ArrowRadius", 60, 400, 0)
     addToggle(espBox, "EspChams", "Chams (Highlight)", Config.Esp, "Chams")
     addSlider(espBox, "EspChamsAlpha", "Chams fill transparency", Config.Esp, "ChamsFillTransparency", 0, 1, 2)
 
     local espColorBox = Tabs.Esp:AddRightGroupbox("Colors")
+    addToggle(espColorBox, "EspRainbow", "Rainbow (overrides colors)", Config.Esp, "Rainbow")
     addColor(espColorBox:AddLabel("Enemy color"), "EspEnemyColor", "Enemy color", Config.Esp, "EnemyColor")
     addColor(espColorBox:AddLabel("Teammate color"), "EspTeamColor", "Teammate color", Config.Esp, "TeamColor")
 
@@ -1233,6 +2171,8 @@ local function buildUi(Library, Options)
     local circleBox = Tabs.Visuals:AddLeftGroupbox("FOV circle")
     local circleToggle = addToggle(circleBox, "ShowFov", "Show FOV circle", Config, "ShowFovCircle")
     addColor(circleToggle, "FovColor", "FOV circle color", Config, "FovColor")
+    addToggle(circleBox, "FovRainbow", "Rainbow", Config, "FovRainbow")
+    addSlider(circleBox, "RainbowSpeed", "Rainbow speed (all rainbow options)", Config, "RainbowSpeed", 0.05, 2, 2)
     if not circle then
         circleBox:AddLabel("Drawing API missing, circle unavailable")
     end
@@ -1240,14 +2180,27 @@ local function buildUi(Library, Options)
     local crosshairBox = Tabs.Visuals:AddLeftGroupbox("Crosshair")
     local crosshairToggle = addToggle(crosshairBox, "CrosshairEnabled", "Enabled", Config.Crosshair, "Enabled")
     addColor(crosshairToggle, "CrosshairColor", "Crosshair color", Config.Crosshair, "Color")
+    addToggle(crosshairBox, "CrosshairRainbow", "Rainbow", Config.Crosshair, "Rainbow")
+    addToggle(crosshairBox, "CrosshairOutline", "Outline", Config.Crosshair, "Outline")
+    addToggle(crosshairBox, "CrosshairDot", "Center dot", Config.Crosshair, "Dot")
+    addSlider(crosshairBox, "CrosshairDotSize", "Dot size", Config.Crosshair, "DotSize", 1, 10, 0)
     addSlider(crosshairBox, "CrosshairLength", "Length", Config.Crosshair, "Length", 1, 40, 0)
     addSlider(crosshairBox, "CrosshairGap", "Gap", Config.Crosshair, "Gap", 0, 30, 0)
     addSlider(crosshairBox, "CrosshairThickness", "Thickness", Config.Crosshair, "Thickness", 1, 6, 0)
+
+    local vignetteBox = Tabs.Visuals:AddRightGroupbox("Vignette")
+    local vignetteToggle = addToggle(vignetteBox, "VignetteEnabled", "Enabled", Config.Vignette, "Enabled")
+    addColor(vignetteToggle, "VignetteColor", "Vignette color", Config.Vignette, "Color")
+    addSlider(vignetteBox, "VignetteIntensity", "Intensity", Config.Vignette, "Intensity", 0, 1, 2)
+    addSlider(vignetteBox, "VignetteSize", "Size", Config.Vignette, "Size", 0.05, 0.6, 2)
 
     local barBox = Tabs.Visuals:AddRightGroupbox("Info bar")
     addToggle(barBox, "BarEnabled", "Show info bar", Config.Bar, "Enabled")
     addToggle(barBox, "BarFps", "Show FPS", Config.Bar, "ShowFps")
     addToggle(barBox, "BarPing", "Show ping", Config.Bar, "ShowPing")
+    addToggle(barBox, "BarSpeed", "Show speed", Config.Bar, "ShowSpeed")
+    addToggle(barBox, "BarPlayers", "Show player count", Config.Bar, "ShowPlayers")
+    addToggle(barBox, "BarClock", "Show clock", Config.Bar, "ShowClock")
 
     local larpBox = Tabs.Visuals:AddRightGroupbox("Larp")
     local larpToggle = larpBox:AddToggle("LarpEnabled", { Text = "Larp as someone", Default = Config.Larp.Enabled })
@@ -1268,17 +2221,95 @@ local function buildUi(Library, Options)
         applyIdentity()
     end)
 
-    -- Misc
-    local cameraBox = Tabs.Misc:AddLeftGroupbox("Camera")
+    -- World: weather
+    local weatherBox = Tabs.World:AddLeftGroupbox("Weather")
+    addToggle(weatherBox, "WeatherEnabled", "Enabled", Config.Weather, "Enabled")
+    addDropdown(weatherBox, "WeatherType", "Type", Config.Weather, "Type", WeatherTypeChoices)
+    addSlider(weatherBox, "WeatherRate", "Density (particles/s)", Config.Weather, "Rate", 10, 800, 0)
+    addSlider(weatherBox, "WeatherSpeed", "Fall speed scale (uncalibrated)", Config.Weather, "SpeedScale", 0.2, 3, 2)
+    addSlider(weatherBox, "WeatherSize", "Particle size scale", Config.Weather, "SizeScale", 0.3, 4, 2)
+    addSlider(weatherBox, "WeatherWind", "Wind (studs/s, world X)", Config.Weather, "Wind", -20, 20, 1)
+    addSlider(weatherBox, "WeatherArea", "Area (studs across)", Config.Weather, "Area", 40, 300, 0)
+    addSlider(weatherBox, "WeatherHeight", "Height above camera (studs)", Config.Weather, "Height", 20, 150, 0)
+    addSlider(weatherBox, "WeatherAlpha", "Transparency", Config.Weather, "Transparency", 0, 0.9, 2)
+    local customColorToggle = addToggle(weatherBox, "WeatherCustomColor", "Custom color", Config.Weather, "CustomColor")
+    addColor(customColorToggle, "WeatherColor", "Particle color", Config.Weather, "Color")
+    addInput(weatherBox, "WeatherTexture", "Particle texture asset id (optional)", Config.Weather, "Texture", "digits or rbxassetid://...")
+
+    -- World: lighting
+    local lightingBox = Tabs.World:AddLeftGroupbox("Lighting")
+    addToggle(lightingBox, "Fullbright", "Fullbright", Config.Misc, "Fullbright")
+    addToggle(lightingBox, "NoFog", "No fog", Config.Misc, "NoFog")
+    addToggle(lightingBox, "TimeEnabled", "Override time of day", Config.Effects.TimeOfDay, "Enabled")
+    addSlider(lightingBox, "TimeClock", "Clock time (hours)", Config.Effects.TimeOfDay, "ClockTime", 0, 24, 1)
+
+    -- World: effects
+    local gradeBox = Tabs.World:AddRightGroupbox("Color grading")
+    addToggle(gradeBox, "CcEnabled", "Enabled", Config.Effects.ColorCorrection, "Enabled")
+    addSlider(gradeBox, "CcBrightness", "Brightness", Config.Effects.ColorCorrection, "Brightness", -1, 1, 2)
+    addSlider(gradeBox, "CcContrast", "Contrast", Config.Effects.ColorCorrection, "Contrast", -1, 1, 2)
+    addSlider(gradeBox, "CcSaturation", "Saturation", Config.Effects.ColorCorrection, "Saturation", -1, 1, 2)
+    addColor(gradeBox:AddLabel("Tint"), "CcTint", "Tint color", Config.Effects.ColorCorrection, "Tint")
+
+    local bloomBox = Tabs.World:AddRightGroupbox("Bloom and sun rays")
+    addToggle(bloomBox, "BloomEnabled", "Bloom", Config.Effects.Bloom, "Enabled")
+    addSlider(bloomBox, "BloomIntensity", "Bloom intensity", Config.Effects.Bloom, "Intensity", 0, 3, 2)
+    addSlider(bloomBox, "BloomSize", "Bloom size", Config.Effects.Bloom, "Size", 0, 56, 0)
+    addSlider(bloomBox, "BloomThreshold", "Bloom threshold", Config.Effects.Bloom, "Threshold", 0, 4, 2)
+    addToggle(bloomBox, "SunEnabled", "Sun rays", Config.Effects.SunRays, "Enabled")
+    addSlider(bloomBox, "SunIntensity", "Sun rays intensity", Config.Effects.SunRays, "Intensity", 0, 1, 2)
+    addSlider(bloomBox, "SunSpread", "Sun rays spread", Config.Effects.SunRays, "Spread", 0, 1, 2)
+
+    -- World: camera and movement
+    local cameraBox = Tabs.World:AddRightGroupbox("Camera")
     addToggle(cameraBox, "FovOverride", "FOV override", Config.Misc, "FovOverride")
     addSlider(cameraBox, "CameraFov", "Camera FOV", Config.Misc, "CameraFov", 30, 120, 0)
 
-    local worldBox = Tabs.Misc:AddLeftGroupbox("World")
-    addToggle(worldBox, "Fullbright", "Fullbright", Config.Misc, "Fullbright")
-    addToggle(worldBox, "NoFog", "No fog", Config.Misc, "NoFog")
-
-    local moveBox = Tabs.Misc:AddRightGroupbox("Movement")
+    local moveBox = Tabs.World:AddRightGroupbox("Movement")
     addToggle(moveBox, "Bhop", "Bunny hop (hold space)", Config.Misc, "Bhop")
+
+    -- Sky tab
+    local skyBox = Tabs.Sky:AddLeftGroupbox("Custom sky")
+    addToggle(skyBox, "SkyEnabled", "Enabled", Config.Sky, "Enabled")
+    addToggle(skyBox, "SkyHide", "Park the game's own sky while active", Config.Sky, "HideOriginal")
+    addInput(skyBox, "SkyAll", "One image id for all six faces", Config.Sky, "AllFaces", "digits or rbxassetid://...")
+    addInput(skyBox, "SkyBack", "Back image id", Config.Sky.Faces, "Back", "digits or rbxassetid://...")
+    addInput(skyBox, "SkyDown", "Down image id", Config.Sky.Faces, "Down", "digits or rbxassetid://...")
+    addInput(skyBox, "SkyFront", "Front image id", Config.Sky.Faces, "Front", "digits or rbxassetid://...")
+    addInput(skyBox, "SkyLeft", "Left image id", Config.Sky.Faces, "Left", "digits or rbxassetid://...")
+    addInput(skyBox, "SkyRight", "Right image id", Config.Sky.Faces, "Right", "digits or rbxassetid://...")
+    addInput(skyBox, "SkyUp", "Up image id", Config.Sky.Faces, "Up", "digits or rbxassetid://...")
+    addSlider(skyBox, "SkyStars", "Star count", Config.Sky, "StarCount", 0, 5000, 0)
+    addSlider(skyBox, "SkySun", "Sun size", Config.Sky, "SunSize", 0, 60, 0)
+    addSlider(skyBox, "SkyMoon", "Moon size", Config.Sky, "MoonSize", 0, 60, 0)
+    addSlider(skyBox, "SkyOrientation", "Rotation (degrees)", Config.Sky, "Orientation", 0, 360, 0)
+    addToggle(skyBox, "SkyBodies", "Show sun and moon", Config.Sky, "CelestialBodies")
+
+    local atmosphereBox = Tabs.Sky:AddRightGroupbox("Atmosphere")
+    addToggle(atmosphereBox, "AtmEnabled", "Enabled", Config.Atmosphere, "Enabled")
+    addSlider(atmosphereBox, "AtmDensity", "Density", Config.Atmosphere, "Density", 0, 1, 2)
+    addSlider(atmosphereBox, "AtmOffset", "Offset", Config.Atmosphere, "Offset", 0, 1, 2)
+    addSlider(atmosphereBox, "AtmGlare", "Glare", Config.Atmosphere, "Glare", 0, 10, 1)
+    addSlider(atmosphereBox, "AtmHaze", "Haze", Config.Atmosphere, "Haze", 0, 10, 1)
+    addColor(atmosphereBox:AddLabel("Color"), "AtmColor", "Atmosphere color", Config.Atmosphere, "Color")
+    addColor(atmosphereBox:AddLabel("Decay color"), "AtmDecay", "Atmosphere decay color", Config.Atmosphere, "Decay")
+
+    local lightColorBox = Tabs.Sky:AddRightGroupbox("Light colors")
+    addToggle(lightColorBox, "LightColorsEnabled", "Enabled", Config.LightColors, "Enabled")
+    addSlider(lightColorBox, "LightExposure", "Exposure", Config.LightColors, "Exposure", -3, 3, 2)
+    addColor(lightColorBox:AddLabel("Color shift top"), "LightTop", "Color shift top", Config.LightColors, "ColorShiftTop")
+    addColor(lightColorBox:AddLabel("Color shift bottom"), "LightBottom", "Color shift bottom", Config.LightColors, "ColorShiftBottom")
+
+    -- Misc tab
+    local overrideBox = Tabs.Misc:AddLeftGroupbox("Movement overrides")
+    addToggle(overrideBox, "SpeedOverride", "Walk speed override", Config.Utility, "WalkSpeedOverride")
+    addSlider(overrideBox, "SpeedValue", "Walk speed (uncalibrated)", Config.Utility, "WalkSpeed", 0, 200, 0)
+    addToggle(overrideBox, "JumpOverride", "Jump power override", Config.Utility, "JumpOverride")
+    addSlider(overrideBox, "JumpValue", "Jump power (uncalibrated)", Config.Utility, "JumpPower", 0, 300, 0)
+    addToggle(overrideBox, "InfiniteJump", "Infinite jump", Config.Utility, "InfiniteJump")
+
+    local utilityBox = Tabs.Misc:AddRightGroupbox("Utility")
+    addToggle(utilityBox, "AntiAfk", "Anti-AFK", Config.Utility, "AntiAfk")
 
     -- Settings
     local menuBox = Tabs.Settings:AddLeftGroupbox("Menu")
@@ -1287,7 +2318,8 @@ local function buildUi(Library, Options)
     Library.ToggleKeybind = Options.MenuKeybind
 
     -- Validate before trusting the Options table (partial build = failure).
-    assert(Options.AimbotKey and Options.MenuKeybind and Options.FovColor and Options.EspEnemyColor,
+    assert(Options.AimbotKey and Options.MenuKeybind and Options.FovColor and Options.EspEnemyColor
+        and Options.WeatherColor and Options.CcTint and Options.AtmColor and Options.LightTop,
         "Linoria Options table missing expected entries")
 
     -- Config saving needs the file API; otherwise skipped with a warning.
@@ -1349,6 +2381,10 @@ connect(UserInputService.InputBegan, function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1 then
         State.FireHeld = true
         rollShot()
+        local camera = Workspace.CurrentCamera
+        if camera then
+            guarded("silent target", refreshSilentTarget, camera) -- arm the redirect for this shot right away
+        end
     end
     if Ui then
         return -- the Linoria key pickers own every other binding
@@ -1391,6 +2427,28 @@ connect(UserInputService.WindowFocusReleased, function()
     State.AimbotHeld = false
     State.FireHeld = false
     State.TriggerSeenAt = nil
+    State.SilentAimPosition = nil
+end)
+
+connect(UserInputService.JumpRequest, function()
+    if not Config.Utility.InfiniteJump then
+        return
+    end
+    local humanoid = localHumanoid()
+    if humanoid and humanoid.Health > 0 then
+        humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+    end
+end)
+
+connect(LocalPlayer.Idled, function()
+    if not Config.Utility.AntiAfk then
+        return
+    end
+    pcall(function()
+        local virtualUser = game:GetService("VirtualUser")
+        virtualUser:CaptureController()
+        virtualUser:ClickButton2(Vector2.new())
+    end)
 end)
 
 -- Start ----------------------------------------------------------------------
@@ -1415,6 +2473,7 @@ RunService:BindToRenderStep("ArsenalAssist", Enum.RenderPriority.Camera.Value + 
         return
     end
     refreshFilter(camera)
+    guarded("silent target", refreshSilentTarget, camera)
     guarded("aimbot", updateAimbot, camera)
     guarded("triggerbot", updateTrigger, camera)
 end)
@@ -1424,5 +2483,5 @@ bindRenderSteps()
 if Ui then
     print("[ArsenalAssist] loaded with Linoria UI. Menu key: " .. Config.Ui.MenuKey .. ".")
 else
-    print("[ArsenalAssist] loaded, fallback keybinds: F1 aimbot, F2 flick, F3 trigger, F4 ESP, End unload.")
+    print("[ArsenalAssist] loaded, fallback keybinds: F1 aimbot, F2 silent, F3 trigger, F4 ESP, End unload.")
 end
